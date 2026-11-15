@@ -1114,6 +1114,77 @@ server.registerTool(
   }
 );
 
+server.registerTool(
+  "clone_image",
+  {
+    title: "Clone Image",
+    description:
+      'Describe an image and write a z-image-turbo prompt that recreates it, using the workstation\'s vision model (Qwen3.8 on llama-server). Give image_url (any public http(s) image; the server downloads it, private/LAN addresses are refused) or image_path (a local file, uploaded for you). Returns a factual description, the recreation prompt and a size matching the source\'s aspect ratio (~1 MP); ~10-20 s. With rounds (1-3) it also refines: each round renders the current prompt with z-image-turbo at a fixed seed (into the private "API_generated" series unless series_id is given), the vision model scores the likeness 1-10, lists the differences and rewrites the prompt. The closest round is reported with its job id. Each round ~20 s.',
+    inputSchema: {
+      image_url: z.string().url().optional().describe("A public http(s) image URL"),
+      image_path: z.string().optional().describe("A local image file to upload"),
+      rounds: z.number().int().min(0).max(3).default(0).describe("Refine rounds (render, compare, rewrite); 0 = describe only"),
+      series_id: z.number().int().optional().describe("Series for refine renders; default API_generated"),
+    },
+  },
+  async ({ image_url, image_path, rounds, series_id }) => {
+    if (!!image_url === !!image_path) {
+      return { content: [{ type: "text" as const, text: "Give exactly one of image_url or image_path." }], isError: true };
+    }
+    const body = image_url ? { image_url } : { image_filename: await resolveReference(image_path!) };
+    const res = await apiFetch("/api/clone-image", { method: "POST", body: JSON.stringify(body) });
+    const r: {
+      source_filename: string; source_width: number; source_height: number; description: string;
+      prompt: string; width: number; height: number; seconds: number;
+    } = await res.json();
+    const lines = [
+      `Source ${r.source_width}x${r.source_height} (saved as ${r.source_filename}), analysed in ${r.seconds}s.`,
+      "", "Description:", r.description, "", `Prompt (render at ${r.width}x${r.height}):`, r.prompt,
+    ];
+    if (rounds > 0) {
+      const series = series_id ?? (await getApiGeneratedSeriesId());
+      const seed = Math.floor(Math.random() * 2 ** 31);
+      let current = r.prompt;
+      const done: { round: number; jobId: string; image: string; score: number | null; differences: string[]; prompt: string }[] = [];
+      for (let n = 1; n <= rounds; n++) {
+        const created = await apiFetch("/jobs", {
+          method: "POST",
+          body: JSON.stringify({ prompt: current, model: "z-image-turbo", width: r.width, height: r.height,
+                                 seed, series_id: series, priority: 5 }),
+        });
+        const { job_id } = (await created.json()) as { job_id: string };
+        let job: { status: string; images?: string[]; error?: string } = { status: "pending" };
+        for (let t = 0; t < 120 && !["completed", "failed", "cancelled"].includes(job.status); t++) {
+          await sleep(2000);
+          job = await (await apiFetch(`/jobs/${job_id}`)).json();
+        }
+        if (job.status !== "completed" || !job.images?.length) {
+          lines.push("", `Round ${n}: render ${job.status}${job.error ? `: ${job.error}` : ""}; stopped.`);
+          break;
+        }
+        const cmp: { score: number | null; differences: string[]; prompt: string } = await (await apiFetch(
+          "/api/clone-image/compare",
+          { method: "POST", body: JSON.stringify({ source_filename: r.source_filename, attempt_job_id: job_id, prompt: current }) },
+        )).json();
+        done.push({ round: n, jobId: job_id, image: job.images[0], score: cmp.score, differences: cmp.differences, prompt: current });
+        current = cmp.prompt;
+      }
+      if (done.length) {
+        // Ties go to the later round: it carries more corrections
+        const best = done.reduce((b, d) => ((d.score ?? 0) >= (b.score ?? 0) ? d : b), done[0]);
+        lines.push("", "Refine rounds (z-image-turbo, seed " + seed + "):");
+        for (const d of done) {
+          lines.push(`- Round ${d.round}: likeness ${d.score ?? "?"}/10, job ${d.jobId} (${API_BASE_URL}/outputs/${d.image})`);
+          for (const diff of d.differences.slice(0, 4)) lines.push(`    · ${diff}`);
+        }
+        lines.push("", `Closest: round ${best.round} (${best.score ?? "?"}/10), job ${best.jobId}. Its prompt:`, best.prompt,
+                   "", "Next suggested prompt (not rendered yet):", current);
+      }
+    }
+    return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+  },
+);
+
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
