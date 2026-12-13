@@ -109,7 +109,7 @@ async function resolveReference(ref: string): Promise<string> {
 
 const QWEN_MODELS = ["qwen-image-2.1", "qwen-image-2.1-turbo", "qwen-image-2.1-uncensored"];
 // Models that take reference_images: the Qwen pair (<image1>…) and P-H3-Image (<Picture 1>…)
-const REFERENCE_MODELS = [...QWEN_MODELS, "p-h3-image"];
+const REFERENCE_MODELS = [...QWEN_MODELS, "p-h3-image", "ideogram-4.6"];
 
 const server = new McpServer({
   name: "comfy-api-zimage",
@@ -121,13 +121,13 @@ server.registerTool(
   {
     title: "Generate Image",
     description:
-      'Generate an image and wait for it (up to 3 min). Goes to the private "API_generated" series. Six models. Describe what you want rather than what you do not — on the guidance-distilled ones a negative phrase conditions toward the thing it names. z-image-turbo: fast, ~3s, the default. qwen-image-2.1: exact text rendering, transparent PNGs, ~16s. qwen-image-2.1-turbo: the same model distilled to 8 steps, same quality and features, ~7s — prefer it over qwen-image-2.1. qwen-image-2.1-uncensored: the base model with ChatR Labs\' uncensored adapter merged in, no content refusals, same features (transparent, reference_images), 35 steps at CFG 5, ~40s; use it only when the other models refuse or sanitise the subject. krea2-turbo: 12B, strong text and skin detail, ~9s. p-h3-image: Pruna\'s 33B model distilled from MiniMax H3, photorealism and editorial/film looks, short quoted text, ~3s at 1 MP and ~8s at 2048x2048 once loaded (~14s cold). The Qwen models also take transparent (an RGBA PNG with a real alpha channel) and reference_images (edits where <image1> is the target, e.g. "replace the background of <image1> with a beach", or try-on "the person in <image1> wearing the jacket from <image2>"). p-h3-image takes up to 8 reference_images, referred to as <Picture 1>…<Picture 8>; its edits keep the scene far better at 2048x2048 and when the prompt names what to keep ("Make it a stormy night; keep the lighthouse, island and composition the same.") — a bare "Edit <Picture 1>. …" at 1024 can re-render the whole scene. A cold model costs 10-30s to load; model_status shows what is already resident. Use get_prompt_guide for prompt tips.',
+      'Generate an image and wait for it (up to 3 min). Goes to the private "API_generated" series. Seven models. Describe what you want rather than what you do not — on the guidance-distilled ones a negative phrase conditions toward the thing it names. z-image-turbo: fast, ~3s, the default. qwen-image-2.1: exact text rendering, transparent PNGs, ~16s. qwen-image-2.1-turbo: the same model distilled to 8 steps, same quality and features, ~7s — prefer it over qwen-image-2.1. qwen-image-2.1-uncensored: the base model with ChatR Labs\' uncensored adapter merged in, no content refusals, same features (transparent, reference_images), 35 steps at CFG 5, ~40s; use it only when the other models refuse or sanitise the subject. krea2-turbo: 12B, strong text and skin detail, ~9s. p-h3-image: Pruna\'s 33B model distilled from MiniMax H3, photorealism and editorial/film looks, short quoted text, ~3s at 1 MP and ~8s at 2048x2048 once loaded (~14s cold). ideogram-4.6: Ideogram 4.6 dev (9.3B), edit-first: precise step-by-step edits that leave the rest untouched, posters and exact typography (put the words in quotes and say where they sit; give hex codes for colours); its Magic Prompt rewrites a short prompt into the detailed caption it was trained on (set magic_prompt false to send exact copy or a JSON caption verbatim). The Qwen models also take transparent (an RGBA PNG with a real alpha channel) and reference_images (edits where <image1> is the target, e.g. "replace the background of <image1> with a beach", or try-on "the person in <image1> wearing the jacket from <image2>"). p-h3-image takes up to 8 reference_images, referred to as <Picture 1>…<Picture 8>; its edits keep the scene far better at 2048x2048 and when the prompt names what to keep ("Make it a stormy night; keep the lighthouse, island and composition the same.") — a bare "Edit <Picture 1>. …" at 1024 can re-render the whole scene. A cold model costs 10-30s to load; model_status shows what is already resident. Use get_prompt_guide for prompt tips.',
     inputSchema: {
       prompt: z
         .string()
         .describe("Text description of the image to generate"),
       model: z
-        .enum(["z-image-turbo", "qwen-image-2.1", "qwen-image-2.1-turbo", "qwen-image-2.1-uncensored", "krea2-turbo", "p-h3-image"])
+        .enum(["z-image-turbo", "qwen-image-2.1", "qwen-image-2.1-turbo", "qwen-image-2.1-uncensored", "krea2-turbo", "p-h3-image", "ideogram-4.6"])
         .default("z-image-turbo")
         .describe("Which model renders it"),
       width: z
@@ -151,7 +151,7 @@ server.registerTool(
         .max(50)
         .optional()
         .describe(
-          "Diffusion steps. Omit to use the model's own default (z-image 9, qwen-image-2.1 25, qwen-image-2.1-uncensored 35, the turbos and p-h3-image 8), which is almost always right."
+          "Diffusion steps. Omit to use the model's own default (z-image 9, qwen-image-2.1 25, qwen-image-2.1-uncensored 35, the turbos and p-h3-image 8, ideogram-4.6 12), which is almost always right."
         ),
       cfg: z
         .number()
@@ -170,24 +170,28 @@ server.registerTool(
         .describe(
           "Qwen models only: return an RGBA PNG with a transparent background. Describe the subject alone, e.g. \"a red fox sticker, isolated\"."
         ),
+      magic_prompt: z
+        .boolean()
+        .default(true)
+        .describe("ideogram-4.6 only: rewrite the prompt with Ideogram's Magic Prompt (default). false sends it verbatim: exact copy, hex codes, a JSON caption."),
       reference_images: z
         .array(z.string())
         .max(10)
         .optional()
         .describe(
-          "Qwen models: up to 10 images to edit or draw from, referred to in the prompt as <image1>…<image10>; <image1> is the edit target. p-h3-image: up to 8, as <Picture 1>…<Picture 8>, <Picture 1> being the one edited. Each entry is a local file path (uploaded for you), a job id from an earlier generate_image, or a filename already on the server. width/height still set the output size, so match <image1>'s aspect ratio."
+          "Qwen models: up to 10 images to edit or draw from, referred to in the prompt as <image1>…<image10>; <image1> is the edit target. p-h3-image: up to 8, as <Picture 1>…<Picture 8>, <Picture 1> being the one edited. ideogram-4.6: up to 8, the first being the one edited (its size is kept); <image1> tags are turned into \"image 1\" for it, so either wording works; say what must not change. Each entry is a local file path (uploaded for you), a job id from an earlier generate_image, or a filename already on the server. width/height still set the output size, so match <image1>'s aspect ratio."
         ),
     },
   },
-  async ({ prompt, model, width, height, steps, cfg, seed, transparent, reference_images }) => {
+  async ({ prompt, model, width, height, steps, cfg, seed, transparent, magic_prompt, reference_images }) => {
     const refs = reference_images ?? [];
     const unsupported =
       transparent && !QWEN_MODELS.includes(model)
         ? `transparent needs a Qwen model (${QWEN_MODELS.join(", ")}), not ${model}.`
         : refs.length && !REFERENCE_MODELS.includes(model)
-          ? `reference_images need a Qwen model or p-h3-image, not ${model}.`
-          : model === "p-h3-image" && refs.length > 8
-            ? "p-h3-image takes at most 8 reference_images."
+          ? `reference_images need a Qwen model, p-h3-image or ideogram-4.6, not ${model}.`
+          : (model === "p-h3-image" || model === "ideogram-4.6") && refs.length > 8
+            ? `${model} takes at most 8 reference_images.`
             : null;
     if (unsupported) {
       return { content: [{ type: "text" as const, text: unsupported }], isError: true };
@@ -213,6 +217,7 @@ server.registerTool(
         // Sent only when chosen: omitted, the backend applies this model's default.
         ...(steps === undefined ? {} : { steps }),
         ...(cfg === undefined ? {} : { cfg }),
+        ...(model === "ideogram-4.6" ? { magic_prompt } : {}),
         seed: seed ?? null,
         ...(transparent ? { transparent } : {}),
         ...(referenceNames.length ? { reference_images: referenceNames } : {}),
@@ -588,7 +593,7 @@ server.registerTool(
       image_job_id: z.string().optional().describe("Job id of an image from generate_image"),
       image_path: z.string().optional().describe("Local image file (png, jpg, webp)"),
       image_model: z
-        .enum(["z-image-turbo", "qwen-image-2.1", "qwen-image-2.1-turbo", "qwen-image-2.1-uncensored", "krea2-turbo", "p-h3-image"])
+        .enum(["z-image-turbo", "qwen-image-2.1", "qwen-image-2.1-turbo", "qwen-image-2.1-uncensored", "krea2-turbo", "p-h3-image", "ideogram-4.6"])
         .default("z-image-turbo")
         .describe("Model for a prompt's image"),
       resolution: z.enum(["512", "1024", "1536"]).default("1024").describe("Shape detail: 512 quickest, 1536 finest (slower)"),
