@@ -60,6 +60,57 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const IMAGE_TYPES: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  bmp: "image/bmp",
+};
+const JOB_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Turn one reference_images entry into a filename the backend can resolve: a job id
+ *  becomes that job's first output, a local file is uploaded, anything else is taken as
+ *  a filename already on the server (a gallery output or an earlier upload). */
+async function resolveReference(ref: string): Promise<string> {
+  if (JOB_ID_RE.test(ref)) {
+    const res = await apiFetch(`/jobs/${ref}`);
+    const job: { status: string; images?: string[] } = await res.json();
+    if (job.status !== "completed" || !job.images?.length) {
+      throw new Error(`Reference job ${ref} has no finished image (status: ${job.status})`);
+    }
+    return job.images[0];
+  }
+
+  const { readFile, stat } = await import("node:fs/promises");
+  const { basename, resolve } = await import("node:path");
+  const abs = resolve(ref.replace(/^~(?=\/)/, process.env.HOME || "~"));
+  const isLocal = await stat(abs).then((st) => st.isFile(), () => false);
+  if (!isLocal) return ref;
+
+  const ext = abs.split(".").pop()?.toLowerCase() || "";
+  const type = IMAGE_TYPES[ext];
+  if (!type) throw new Error(`Reference ${ref} is not a supported image (png, jpg, webp, gif, bmp)`);
+  const body = new FormData();
+  body.append("file", new Blob([await readFile(abs)], { type }), basename(abs));
+  // Multipart: fetch sets the boundary itself, so apiFetch's JSON content type must not apply.
+  const res = await fetch(`${API_BASE_URL}/api/images/upload`, {
+    method: "POST",
+    body,
+    headers: API_KEY ? { "X-API-Key": API_KEY } : {},
+  });
+  if (!res.ok) {
+    throw new Error(`Uploading ${ref} failed: API ${res.status}: ${await res.text().catch(() => "")}`);
+  }
+  const uploaded: { filename: string } = await res.json();
+  return uploaded.filename;
+}
+
+const QWEN_MODELS = ["qwen-image-2.1", "qwen-image-2.1-turbo", "qwen-image-2.1-uncensored"];
+// Models that take reference_images: the Qwen pair (<image1>…) and P-H3-Image (<Picture 1>…)
+const REFERENCE_MODELS = [...QWEN_MODELS, "p-h3-image", "ideogram-4.6"];
+
 const server = new McpServer({
   name: "comfy-api-zimage",
   version: "1.0.0",
@@ -70,13 +121,13 @@ server.registerTool(
   {
     title: "Generate Image",
     description:
-      'Generate an image and wait for it (up to 3 min). Goes to the private "API_generated" series. Three models, all guidance-distilled, so describe what you want rather than what you do not — a negative phrase conditions these toward the thing it names. z-image-turbo: fast, ~3s, the default. qwen-image-2.1: exact text rendering, transparent PNGs, ~16s. krea2-turbo: 12B, strong text and skin detail, ~9s. A cold model costs 10-30s to load; model_status shows what is already resident. Use get_prompt_guide for prompt tips.',
+      'Generate an image and wait for it (up to 3 min). Goes to the private "API_generated" series. Seven models. Describe what you want rather than what you do not — on the guidance-distilled ones a negative phrase conditions toward the thing it names. z-image-turbo: fast, ~3s, the default. qwen-image-2.1: exact text rendering, transparent PNGs, ~16s. qwen-image-2.1-turbo: the same model distilled to 8 steps, same quality and features, ~7s — prefer it over qwen-image-2.1. qwen-image-2.1-uncensored: the base model with ChatR Labs\' uncensored adapter merged in, no content refusals, same features (transparent, reference_images), 35 steps at CFG 5, ~40s; use it only when the other models refuse or sanitise the subject. krea2-turbo: 12B, strong text and skin detail, ~9s. p-h3-image: Pruna\'s 33B model distilled from MiniMax H3, photorealism and editorial/film looks, short quoted text, ~3s at 1 MP and ~8s at 2048x2048 once loaded (~14s cold). ideogram-4.6: Ideogram 4.6 dev (9.3B), edit-first: precise step-by-step edits that leave the rest untouched, posters and exact typography (put the words in quotes and say where they sit; give hex codes for colours); its Magic Prompt rewrites a short prompt into the detailed caption it was trained on (set magic_prompt false to send exact copy or a JSON caption verbatim). The Qwen models also take transparent (an RGBA PNG with a real alpha channel) and reference_images (edits where <image1> is the target, e.g. "replace the background of <image1> with a beach", or try-on "the person in <image1> wearing the jacket from <image2>"). p-h3-image takes up to 8 reference_images, referred to as <Picture 1>…<Picture 8>; its edits keep the scene far better at 2048x2048 and when the prompt names what to keep ("Make it a stormy night; keep the lighthouse, island and composition the same.") — a bare "Edit <Picture 1>. …" at 1024 can re-render the whole scene. A cold model costs 10-30s to load; model_status shows what is already resident. Use get_prompt_guide for prompt tips.',
     inputSchema: {
       prompt: z
         .string()
         .describe("Text description of the image to generate"),
       model: z
-        .enum(["z-image-turbo", "qwen-image-2.1", "krea2-turbo"])
+        .enum(["z-image-turbo", "qwen-image-2.1", "qwen-image-2.1-turbo", "qwen-image-2.1-uncensored", "krea2-turbo", "p-h3-image", "ideogram-4.6"])
         .default("z-image-turbo")
         .describe("Which model renders it"),
       width: z
@@ -100,22 +151,60 @@ server.registerTool(
         .max(50)
         .optional()
         .describe(
-          "Diffusion steps. Omit to use the model's own default (9 / 25 / 8), which is almost always right."
+          "Diffusion steps. Omit to use the model's own default (z-image 9, qwen-image-2.1 25, qwen-image-2.1-uncensored 35, the turbos and p-h3-image 8, ideogram-4.6 12), which is almost always right."
         ),
       cfg: z
         .number()
         .min(0)
         .max(20)
-        .default(1.0)
-        .describe("CFG scale (1.0 for turbo, it doesn't use CFG)"),
+        .optional()
+        .describe("CFG scale. Omit for the model's own (1.0 for all but qwen-image-2.1-uncensored, which samples at 5)."),
       seed: z
         .number()
         .int()
         .optional()
         .describe("Random seed for reproducibility. Omit for random."),
+      transparent: z
+        .boolean()
+        .default(false)
+        .describe(
+          "Qwen models only: return an RGBA PNG with a transparent background. Describe the subject alone, e.g. \"a red fox sticker, isolated\"."
+        ),
+      magic_prompt: z
+        .boolean()
+        .default(true)
+        .describe("ideogram-4.6 only: rewrite the prompt with Ideogram's Magic Prompt (default). false sends it verbatim: exact copy, hex codes, a JSON caption."),
+      reference_images: z
+        .array(z.string())
+        .max(10)
+        .optional()
+        .describe(
+          "Qwen models: up to 10 images to edit or draw from, referred to in the prompt as <image1>…<image10>; <image1> is the edit target. p-h3-image: up to 8, as <Picture 1>…<Picture 8>, <Picture 1> being the one edited. ideogram-4.6: up to 8, the first being the one edited (its size is kept); <image1> tags are turned into \"image 1\" for it, so either wording works; say what must not change. Each entry is a local file path (uploaded for you), a job id from an earlier generate_image, or a filename already on the server. width/height still set the output size, so match <image1>'s aspect ratio."
+        ),
     },
   },
-  async ({ prompt, model, width, height, steps, cfg, seed }) => {
+  async ({ prompt, model, width, height, steps, cfg, seed, transparent, magic_prompt, reference_images }) => {
+    const refs = reference_images ?? [];
+    const unsupported =
+      transparent && !QWEN_MODELS.includes(model)
+        ? `transparent needs a Qwen model (${QWEN_MODELS.join(", ")}), not ${model}.`
+        : refs.length && !REFERENCE_MODELS.includes(model)
+          ? `reference_images need a Qwen model, p-h3-image or ideogram-4.6, not ${model}.`
+          : (model === "p-h3-image" || model === "ideogram-4.6") && refs.length > 8
+            ? `${model} takes at most 8 reference_images.`
+            : null;
+    if (unsupported) {
+      return { content: [{ type: "text" as const, text: unsupported }], isError: true };
+    }
+    let referenceNames: string[];
+    try {
+      referenceNames = await Promise.all(refs.map(resolveReference));
+    } catch (err) {
+      return {
+        content: [{ type: "text" as const, text: (err as Error).message }],
+        isError: true,
+      };
+    }
     const seriesId = await getApiGeneratedSeriesId();
 
     const createRes = await apiFetch("/jobs", {
@@ -127,8 +216,11 @@ server.registerTool(
         height,
         // Sent only when chosen: omitted, the backend applies this model's default.
         ...(steps === undefined ? {} : { steps }),
-        cfg,
+        ...(cfg === undefined ? {} : { cfg }),
+        ...(model === "ideogram-4.6" ? { magic_prompt } : {}),
         seed: seed ?? null,
+        ...(transparent ? { transparent } : {}),
+        ...(referenceNames.length ? { reference_images: referenceNames } : {}),
         priority: 5,
         series_id: seriesId,
       }),
@@ -161,6 +253,8 @@ server.registerTool(
                 `Images: ${images.join(", ")}`,
                 `URLs: ${urls.join(", ")}`,
                 `Seed: ${status.seed ?? "unknown"}`,
+                ...(referenceNames.length ? [`References: ${referenceNames.join(", ")}`] : []),
+                ...(transparent ? ["Transparent: RGBA PNG"] : []),
                 `Series: API_generated (private)`,
                 "",
                 "Use download_image to save the image locally.",
@@ -213,61 +307,122 @@ server.registerTool(
   {
     title: "Generate Video",
     description:
-      'Animate an image that was already generated, and wait for it. Both models are image-to-video, so generate_image first and pass the job id it returns. minimax-h3: 12B, 24fps, generates its own soundtrack in the same pass, ~41 GB of VRAM, the default and the one that works. ltx-2: wants ~52 GB, which this machine often cannot free, so it may fail on arrival. Video takes minutes; check model_status first, since loading one of these evicts whatever is resident.',
+      'Make a video and wait for it. Image-to-video: generate_image first and pass the job id it returns. Text-to-video: omit source_job_id and describe the whole shot in the prompt. First + last frame: also pass last_source_job_id; the clip starts on the first image and ends on the second, so describe the change between them. Reference-to-video (pika-h3-flex): pass reference_images (1-9) and name them <Picture 1>… in the prompt. The clip joins the image\'s series (text- and reference-to-video: the private "API_generated"), unless series_id says otherwise. All models run 24fps and generate their own soundtrack in the same pass. Leave width, height and frames out to get each model\'s default (~5 s). pika-h3-flex (the default and preferred, best quality): Pika\'s 6-step adapter on MiniMax H3, ~42 GB of VRAM; does all four modes; 832x480 5 s takes ~45 s warm, ~60 s cold (1344x768: ~166 s); native sizes 480p and 768p; reference-to-video ~90-120 s at 832x480. ltx-2.5: 22B distilled, ~41 GB, the fastest; 1024x576 5 s in ~20 s warm, ~30 s cold; text, image and first + last frame; sides rounded down to multiples of 64; pick it when speed matters more than quality. minimax-h3: plain H3 at 20 steps, image-to-video only, ~125 s; rarely needed now. Video takes minutes; check model_status first, since loading one of these evicts whatever is resident.',
     inputSchema: {
       prompt: z
         .string()
         .describe(
-          "The motion to add. Describe what moves; the source image already settles how the scene looks."
+          "The motion to add: what moves, the camera, the sound, dialogue in quotes. The source image settles how the scene looks; without one (text-to-video) describe the scene too."
         ),
       source_job_id: z
         .string()
-        .describe("Job id of the image to animate, from generate_image"),
+        .optional()
+        .describe("Job id of the image to animate, from generate_image. Omit for text-to-video (ltx-2.5 or pika-h3-flex)."),
+      last_source_job_id: z
+        .string()
+        .optional()
+        .describe("Job id of the image the clip should end on (first + last frame, ltx-2.5 or pika-h3-flex). Needs source_job_id."),
+      reference_images: z
+        .array(z.string())
+        .min(1)
+        .max(9)
+        .optional()
+        .describe(
+          "Reference-to-video (pika-h3-flex only): 1-9 images the clip is built around (people, products, places), each a job id from generate_image, a local file path (uploaded for you) or a filename on the server. Name them in the prompt as <Picture 1>, <Picture 2>… in this order and say what each is, e.g. \"The woman in <Picture 1> rides the scooter from <Picture 2> along the coast\". Do not combine with source_job_id."
+        ),
+      series_id: z
+        .number()
+        .int()
+        .optional()
+        .describe("Series for the clip (series are shared with images). Omitted: the source image's series, or API_generated for text-to-video and reference-to-video."),
       model: z
-        .enum(["minimax-h3", "ltx-2"])
-        .default("minimax-h3")
+        .enum(["pika-h3-flex", "ltx-2.5", "minimax-h3"])
+        .default("pika-h3-flex")
         .describe("Which model renders it"),
       width: z
         .number()
         .int()
         .min(256)
         .max(1920)
-        .default(960)
-        .describe("Video width (a multiple of 32 for H3)"),
+        .optional()
+        .describe("Video width (a multiple of 64 for LTX-2.5, 32 for H3 and Pika). Omitted: the model's default (Pika 832, LTX-2.5 1024, H3 960)."),
       height: z
         .number()
         .int()
         .min(256)
         .max(1080)
-        .default(544)
-        .describe("Video height (a multiple of 32 for H3)"),
+        .optional()
+        .describe("Video height (a multiple of 64 for LTX-2.5, 32 for H3 and Pika). Omitted: the model's default (Pika 480, LTX-2.5 576, H3 544)."),
       frames: z
         .number()
         .int()
         .min(9)
         .max(257)
-        .default(124)
+        .optional()
         .describe(
-          "Frames at 24fps. H3 decodes 17n+5 and rounds up to the next valid count, between 5 and 15 seconds. 124 is ~5.2s."
+          "Frames at 24fps, rounded up to the next count the model decodes: 8n+1 for LTX-2.5, 17n+5 for H3 and Pika (5 to 15 seconds). Omitted: ~5 s (124 for Pika and H3, 121 for LTX-2.5)."
         ),
       audio: z
         .boolean()
         .default(true)
         .describe(
-          "Generate a soundtrack. H3 denoises audio alongside the picture, so turning this off does not save time; it produces a silent file."
+          "Generate a soundtrack. Every model denoises audio alongside the picture, so turning this off does not save time; it produces a silent file."
         ),
     },
   },
-  async ({ prompt, source_job_id, model, width, height, frames, audio }) => {
+  async ({ prompt, source_job_id, last_source_job_id, reference_images, series_id, model, width, height, frames, audio }) => {
+    const r2v = !!reference_images?.length;
+    if (r2v && (source_job_id || last_source_job_id || model !== "pika-h3-flex")) {
+      return {
+        content: [{ type: "text" as const, text: "reference_images is its own mode: use model pika-h3-flex and leave out source_job_id and last_source_job_id." }],
+        isError: true,
+      };
+    }
+    let referenceNames: string[] = [];
+    if (r2v) {
+      try {
+        referenceNames = await Promise.all(reference_images!.map((ref) => (JOB_ID_RE.test(ref) ? Promise.resolve(ref) : resolveReference(ref))));
+      } catch (err) {
+        return { content: [{ type: "text" as const, text: (err as Error).message }], isError: true };
+      }
+    }
+    const t2v = !source_job_id && !r2v;
+    if (last_source_job_id && t2v) {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: "last_source_job_id needs source_job_id: first + last frame animates from one image to another.",
+          },
+        ],
+        isError: true,
+      };
+    }
+    if ((t2v || last_source_job_id) && model === "minimax-h3") {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `${t2v ? "Text-to-video" : "First + last frame"} needs ltx-2.5 or pika-h3-flex; minimax-h3 can only animate a single image.`,
+          },
+        ],
+        isError: true,
+      };
+    }
     const createRes = await apiFetch("/video/jobs", {
       method: "POST",
       body: JSON.stringify({
         prompt,
-        source_job_id,
+        ...(r2v ? { mode: "r2v", reference_images: referenceNames }
+          : t2v ? { mode: "t2v" } : last_source_job_id ? { mode: "flf", source_job_id, last_source_job_id } : { source_job_id }),
+        // Image-to-video follows its image unless told otherwise; text- and reference-to-video
+        // have no single image, so they land where MCP images do
+        ...(series_id !== undefined ? { series_id } : t2v || r2v ? { series_id: await getApiGeneratedSeriesId() } : {}),
         model,
-        width,
-        height,
-        frames,
+        // Left out, the backend uses the model's own size and ~5 s length
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        ...(frames !== undefined ? { frames } : {}),
         audio,
         priority: 5,
       }),
@@ -282,6 +437,9 @@ server.registerTool(
         status: string;
         video_filename?: string;
         error?: string;
+        width?: number;
+        height?: number;
+        frames?: number;
       } = await statusRes.json();
 
       if (status.status === "completed") {
@@ -293,12 +451,11 @@ server.registerTool(
               text: [
                 "Video generated.",
                 `Job ID: ${jobId}`,
-                `Model: ${model}`,
+                `Model: ${model}${t2v ? " (text-to-video)" : r2v ? " (reference-to-video)" : last_source_job_id ? " (first + last frame)" : ""}`,
                 `File: ${name}`,
-                status.video_filename
-                  ? `Save it with download_image("${name}").`
-                  : "",
-                `Frames: ${frames} (~${(frames / 24).toFixed(1)}s at 24fps)`,
+                status.video_filename ? `Save it with download_image("${name}").` : "",
+                status.width && status.height ? `Size: ${status.width}x${status.height}` : "",
+                status.frames ?? frames ? `Frames: ${status.frames ?? frames} (~${((status.frames ?? frames)! / 24).toFixed(1)}s at 24fps)` : "",
                 audio ? "" : "Silent (audio disabled)",
               ]
                 .filter(Boolean)
@@ -420,6 +577,105 @@ server.registerTool(
     }
 
     return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+  }
+);
+
+const MESH_POLL_TIMEOUT = 900000; // a textured model takes ~1.5-3 min, more when queued
+
+server.registerTool(
+  "generate_3d",
+  {
+    title: "Generate 3D Model",
+    description:
+      'Make a textured 3D model (GLB) from one picture with TRELLIS.2 on the workstation, and wait for it. Give exactly one input: prompt (rendered to an image first with image_model, then modelled), image_job_id (an image from generate_image) or image_path (a local file, uploaded for you). One object on a plain background models best: write prompts like "A brass desk lamp with a green glass shade, single object centred, plain light grey background, soft studio light". The back is inferred, so a 3/4 view of the object helps. Defaults: 1024 detail, the surface rebuilt and reduced to ~200k faces, a 2048px texture (colour, roughness, metal), ~1.5 min once loaded plus ~5 s for a prompt\'s image, ~10 MB GLB. Loading TRELLIS.2 adds ~20 s and ~8 GB of GPU memory; jobs also wait for ~6 GB of free RAM (the texture is baked on the CPU). Models go to the image\'s series, or the private "API_generated" for prompts and files. Pass save_dir to download the GLB. With model "idol" the result is a 3D Gaussian splat (.ply) instead: seconds rather than minutes, photoreal from every angle, viewable in splat viewers, but not a mesh (no texture, faces or editing tools).',
+    inputSchema: {
+      prompt: z.string().optional().describe("Describe one object to render and model"),
+      image_job_id: z.string().optional().describe("Job id of an image from generate_image"),
+      image_path: z.string().optional().describe("Local image file (png, jpg, webp)"),
+      image_model: z
+        .enum(["z-image-turbo", "qwen-image-2.1", "qwen-image-2.1-turbo", "qwen-image-2.1-uncensored", "krea2-turbo", "p-h3-image", "ideogram-4.6"])
+        .default("z-image-turbo")
+        .describe("Model for a prompt's image"),
+      resolution: z.enum(["512", "1024", "1536"]).default("1024").describe("Shape detail: 512 quickest, 1536 finest (slower)"),
+      texture: z.boolean().default(true).describe("Bake a texture; false gives a plain grey mesh (~35 s)"),
+      texture_size: z.union([z.literal(1024), z.literal(2048), z.literal(4096)]).default(2048),
+      target_faces: z.number().int().min(5000).max(1000000).default(200000)
+        .describe("Reduce the rebuilt surface to about this many faces (50k suits game props)"),
+      model: z.enum(["trellis-2", "idol"]).default("trellis-2")
+        .describe("trellis-2: textured mesh (GLB). idol: 3D Gaussian splat (PLY) in seconds, photoreal from any angle but not a mesh"),
+      gaussians: z.number().int().min(32768).max(1048576).multipleOf(32).default(262144)
+        .describe("idol only: number of Gaussians"),
+      clean_input: z.boolean().default(true)
+        .describe("First redraw the picture with Qwen Turbo: the object alone, complete, plain background, flat light (~10 s). Fixes sheets, scenes, harsh light"),
+      multi_view: z.boolean().default(false)
+        .describe("trellis-2 only: Qwen-Image-Edit-2511 draws front, left, back and right (~1 min) and the model is built from all four. Better backs for characters and figures; boxy objects can warp"),
+      clean_surface: z.boolean().default(true)
+        .describe("Shape-preserving simplify, smoothed shading and a baked normal map (~12 s)"),
+      seed: z.number().int().optional(),
+      series_id: z.number().int().optional().describe("Series for the model (and a prompt's image)"),
+      save_dir: z.string().optional().describe("Local directory to save the GLB into"),
+    },
+  },
+  async ({ prompt, image_job_id, image_path, image_model, resolution, texture, texture_size, target_faces, model, gaussians, clean_input, clean_surface, multi_view, seed, series_id, save_dir }) => {
+    const inputs = [prompt, image_job_id, image_path].filter((x) => x);
+    if (inputs.length !== 1) {
+      return { content: [{ type: "text" as const, text: "Give exactly one of prompt, image_job_id or image_path." }], isError: true };
+    }
+    let source: Record<string, unknown>;
+    try {
+      source = prompt ? { prompt, image_model }
+        : image_job_id ? { source_job_id: image_job_id }
+        : { image_filename: await resolveReference(image_path!) };
+    } catch (err) {
+      return { content: [{ type: "text" as const, text: (err as Error).message }], isError: true };
+    }
+    const series = series_id ?? (image_job_id ? undefined : await getApiGeneratedSeriesId());
+    const createRes = await apiFetch("/3d/jobs", {
+      method: "POST",
+      body: JSON.stringify({
+        ...source, model, gaussians, resolution, texture, texture_size, target_faces, clean_input, clean_surface, multi_view,
+        ...(seed !== undefined ? { seed } : {}),
+        ...(series !== undefined ? { series_id: series } : {}),
+        priority: 5,
+      }),
+    });
+    const job: { job_id: string } = await createRes.json();
+    const start = Date.now();
+    while (Date.now() - start < MESH_POLL_TIMEOUT) {
+      const st: {
+        status: string; error?: string; glb_url?: string; glb_size?: number; source_image?: string;
+        started_at?: string; completed_at?: string;
+      } = await (await apiFetch(`/3d/jobs/${job.job_id}`)).json();
+      if (st.status === "completed" && st.glb_url) {
+        const url = `${API_BASE_URL}${st.glb_url}`;
+        const lines = [
+          "3D model generated.",
+          `Job ID: ${job.job_id}`,
+          `${st.glb_url.endsWith(".ply") ? "Splat (PLY)" : "GLB"}: ${url} (${((st.glb_size ?? 0) / 1e6).toFixed(1)} MB)`,
+          st.source_image ? `Input image: ${st.source_image}` : "",
+          st.started_at && st.completed_at
+            ? `Modelled in ${Math.round((Date.parse(st.completed_at) - Date.parse(st.started_at)) / 1000)} s`
+            : "",
+        ];
+        if (save_dir) {
+          const { writeFile, mkdir } = await import("node:fs/promises");
+          const { join, resolve } = await import("node:path");
+          const dir = resolve(save_dir.replace(/^~(?=\/)/, process.env.HOME || "~"));
+          await mkdir(dir, { recursive: true });
+          const res = await fetch(url, { headers: API_KEY ? { "X-API-Key": API_KEY } : {} });
+          if (!res.ok) throw new Error(`Download failed: ${res.status}`);
+          const target = join(dir, st.glb_url.split("/").pop()!);
+          await writeFile(target, Buffer.from(await res.arrayBuffer()));
+          lines.push(`Saved to: ${target}`);
+        }
+        return { content: [{ type: "text" as const, text: lines.filter(Boolean).join("\n") }] };
+      }
+      if (st.status === "failed" || st.status === "cancelled") {
+        return { content: [{ type: "text" as const, text: `3D model ${st.status}.\nJob ID: ${job.job_id}\nError: ${st.error ?? "unknown"}` }], isError: true };
+      }
+      await sleep(3000);
+    }
+    return { content: [{ type: "text" as const, text: `Still modelling after ${MESH_POLL_TIMEOUT / 60000} min.\nJob ID: ${job.job_id}\nIt keeps running; it will appear on the /3d page.` }] };
   }
 );
 
@@ -685,6 +941,256 @@ server.registerTool(
       ],
     };
   }
+);
+
+// ============== Blender ==============
+// Scripts run headless on the workstation's Blender 4.2 (the blender service behind
+// comfy-api), so a laptop with no Blender gets renders and 3D exports.
+
+interface BlenderArtifact {
+  name: string;
+  size: number;
+  url: string;
+}
+
+interface BlenderJob {
+  job_id: string;
+  status: string;
+  title: string;
+  run_status: string | null;
+  duration: number | null;
+  output: string | null;
+  error: string | null;
+  traceback: string | null;
+  log_tail: string | null;
+  artifacts: BlenderArtifact[];
+  position: number | null;
+}
+
+const BLENDER_INLINE_IMAGE_MAX = 3 * 1024 * 1024;
+const BLENDER_OUTPUT_TAIL = 6000;
+
+async function fetchBlenderFile(a: BlenderArtifact): Promise<Buffer> {
+  const res = await fetch(`${API_BASE_URL}${a.url}`, {
+    headers: API_KEY ? { "X-API-Key": API_KEY } : {},
+  });
+  if (!res.ok) throw new Error(`Download of ${a.name} failed: ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
+async function blenderResult(job: BlenderJob, saveDir?: string, returnImage = true) {
+  const content: Array<
+    | { type: "text"; text: string }
+    | { type: "image"; data: string; mimeType: string }
+  > = [];
+  const lines: string[] = [];
+
+  if (job.status === "pending" || job.status === "processing") {
+    lines.push(
+      `Blender job ${job.job_id} is ${job.status}${job.position ? ` (queue #${job.position})` : ""}.`,
+      "Check again with blender_job_status."
+    );
+    return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+  }
+
+  const ok = job.status === "completed";
+  lines.push(
+    `${ok ? "OK" : job.run_status === "timeout" ? "TIMEOUT" : "ERROR"} — Blender job ${job.job_id}` +
+      (job.duration != null ? ` (${job.duration.toFixed(1)}s)` : "")
+  );
+  if (job.error) lines.push(`Error: ${job.error}`);
+  if (job.traceback) lines.push("", "Traceback:", job.traceback.trimEnd());
+  if (!job.traceback && job.log_tail) lines.push("", "Blender log (tail):", job.log_tail.trimEnd());
+  if (job.output) {
+    const out = job.output.length > BLENDER_OUTPUT_TAIL
+      ? "…" + job.output.slice(-BLENDER_OUTPUT_TAIL)
+      : job.output;
+    lines.push("", "Output:", out.trimEnd());
+  }
+
+  if (job.artifacts.length) {
+    lines.push("", "Files:");
+    let saved: string | null = null;
+    if (saveDir) {
+      const { writeFile, mkdir } = await import("node:fs/promises");
+      const { resolve, join, dirname } = await import("node:path");
+      saved = resolve(saveDir);
+      for (const a of job.artifacts) {
+        const target = join(saved, a.name);
+        await mkdir(dirname(target), { recursive: true });
+        await writeFile(target, await fetchBlenderFile(a));
+      }
+    }
+    for (const a of job.artifacts) {
+      lines.push(`  ${a.name} (${(a.size / 1024).toFixed(0)} KB)  ${API_BASE_URL}${a.url}`);
+    }
+    if (saved) lines.push(`Saved to ${saved}`);
+  }
+
+  content.push({ type: "text", text: lines.join("\n") });
+
+  // Showing the render back is what lets the model judge and improve it.
+  const image = returnImage
+    ? job.artifacts.find((a) => /\.(png|jpe?g|webp)$/i.test(a.name) && a.size <= BLENDER_INLINE_IMAGE_MAX)
+    : undefined;
+  if (image) {
+    const ext = image.name.split(".").pop()!.toLowerCase();
+    const mimeType = ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : "image/jpeg";
+    content.push({ type: "image", data: (await fetchBlenderFile(image)).toString("base64"), mimeType });
+  }
+  return { content };
+}
+
+server.registerTool(
+  "blender_guide",
+  {
+    title: "Blender Guide",
+    description:
+      "The rules and the `bh` helper reference for blender_run scripts (Blender 4.2, headless, CPU). Read it once before writing your first Blender script in a session.",
+    inputSchema: {},
+  },
+  async () => {
+    const res = await apiFetch("/blender/guide");
+    return { content: [{ type: "text" as const, text: await res.text() }] };
+  }
+);
+
+server.registerTool(
+  "blender_run",
+  {
+    title: "Run Blender Script",
+    description: [
+      "Run a Python (bpy) script in headless Blender 4.2 LTS on the workstation and wait for it. Returns prints, a traceback with your script's line numbers on failure, the files written, and the first render as an image so you can judge and refine it. Read blender_guide first.",
+      "Each run is a fresh Blender with the factory scene; `bpy`, `bh`, `mathutils`, `math` are preloaded; relative paths become downloadable files; continue earlier work with bh.save() then bh.load('blender/<job_id>/scene.blend').",
+      "Rules: (1) 4.x Principled names only (`Specular IOR Level`, `Transmission Weight`, `Emission Color`, `Coat Weight`…) — or use bh.material(color, roughness=, metallic=, transmission=, emission=…). (2) No viewport: view3d operators fail poll(); aim with bh.frame()/bh.look_at(). (3) CPU only: render with Cycles via bh.render(); EEVEE is ~20x slower here. (4) Always set samples (default would be 4096): 16–32 to iterate, 64–128 for finals.",
+      "Quick product shot: build meshes → bh.studio() → bh.frame() → bh.render('render.png'). Cost ≈ 1s + render time.",
+    ].join("\n"),
+    inputSchema: {
+      script: z.string().describe("Python source using bpy and bh"),
+      timeout: z
+        .number()
+        .int()
+        .min(5)
+        .max(3600)
+        .default(300)
+        .describe("Seconds before the run is killed; partial prints are still returned"),
+      title: z
+        .string()
+        .optional()
+        .describe("Label shown on the comfy-api /blender page (default: the script's first # comment)"),
+      save_dir: z
+        .string()
+        .optional()
+        .describe("Local directory to download every produced file into"),
+      return_image: z
+        .boolean()
+        .default(true)
+        .describe("Attach the first rendered image (≤3 MB) to the result"),
+    },
+  },
+  async ({ script, timeout, title, save_dir, return_image }) => {
+    const createRes = await apiFetch("/blender/jobs", {
+      method: "POST",
+      body: JSON.stringify({ script, timeout, title, source: "mcp" }),
+    });
+    let job: BlenderJob = await createRes.json();
+    // Wait out the script's own timeout plus queueing slack, then hand back the job id.
+    const deadline = Date.now() + Math.min(timeout * 1000 + 120000, VIDEO_POLL_TIMEOUT);
+    while ((job.status === "pending" || job.status === "processing") && Date.now() < deadline) {
+      await sleep(job.status === "pending" ? POLL_INTERVAL : 1000);
+      job = await (await apiFetch(`/blender/jobs/${job.job_id}`)).json();
+    }
+    return blenderResult(job, save_dir, return_image);
+  }
+);
+
+server.registerTool(
+  "blender_job_status",
+  {
+    title: "Blender Job Status",
+    description:
+      "Result of a Blender job by id — for a long render blender_run stopped waiting on, or to re-download files.",
+    inputSchema: {
+      job_id: z.string().describe('Blender job id, e.g. "bl-12decade0073"'),
+      save_dir: z.string().optional().describe("Local directory to download the job's files into"),
+      return_image: z.boolean().default(true).describe("Attach the first rendered image (≤3 MB)"),
+    },
+  },
+  async ({ job_id, save_dir, return_image }) => {
+    const job: BlenderJob = await (await apiFetch(`/blender/jobs/${job_id}`)).json();
+    return blenderResult(job, save_dir, return_image);
+  }
+);
+
+server.registerTool(
+  "clone_image",
+  {
+    title: "Clone Image",
+    description:
+      'Describe an image and write a z-image-turbo prompt that recreates it, using the workstation\'s vision model (Qwen3.8 on llama-server). Give image_url (any public http(s) image; the server downloads it, private/LAN addresses are refused) or image_path (a local file, uploaded for you). Returns a factual description, the recreation prompt and a size matching the source\'s aspect ratio (~1 MP); ~10-20 s. With rounds (1-3) it also refines: each round renders the current prompt with z-image-turbo at a fixed seed (into the private "API_generated" series unless series_id is given), the vision model scores the likeness 1-10, lists the differences and rewrites the prompt. The closest round is reported with its job id. Each round ~20 s.',
+    inputSchema: {
+      image_url: z.string().url().optional().describe("A public http(s) image URL"),
+      image_path: z.string().optional().describe("A local image file to upload"),
+      rounds: z.number().int().min(0).max(3).default(0).describe("Refine rounds (render, compare, rewrite); 0 = describe only"),
+      series_id: z.number().int().optional().describe("Series for refine renders; default API_generated"),
+    },
+  },
+  async ({ image_url, image_path, rounds, series_id }) => {
+    if (!!image_url === !!image_path) {
+      return { content: [{ type: "text" as const, text: "Give exactly one of image_url or image_path." }], isError: true };
+    }
+    const body = image_url ? { image_url } : { image_filename: await resolveReference(image_path!) };
+    const res = await apiFetch("/api/clone-image", { method: "POST", body: JSON.stringify(body) });
+    const r: {
+      source_filename: string; source_width: number; source_height: number; description: string;
+      prompt: string; width: number; height: number; seconds: number;
+    } = await res.json();
+    const lines = [
+      `Source ${r.source_width}x${r.source_height} (saved as ${r.source_filename}), analysed in ${r.seconds}s.`,
+      "", "Description:", r.description, "", `Prompt (render at ${r.width}x${r.height}):`, r.prompt,
+    ];
+    if (rounds > 0) {
+      const series = series_id ?? (await getApiGeneratedSeriesId());
+      const seed = Math.floor(Math.random() * 2 ** 31);
+      let current = r.prompt;
+      const done: { round: number; jobId: string; image: string; score: number | null; differences: string[]; prompt: string }[] = [];
+      for (let n = 1; n <= rounds; n++) {
+        const created = await apiFetch("/jobs", {
+          method: "POST",
+          body: JSON.stringify({ prompt: current, model: "z-image-turbo", width: r.width, height: r.height,
+                                 seed, series_id: series, priority: 5 }),
+        });
+        const { job_id } = (await created.json()) as { job_id: string };
+        let job: { status: string; images?: string[]; error?: string } = { status: "pending" };
+        for (let t = 0; t < 120 && !["completed", "failed", "cancelled"].includes(job.status); t++) {
+          await sleep(2000);
+          job = await (await apiFetch(`/jobs/${job_id}`)).json();
+        }
+        if (job.status !== "completed" || !job.images?.length) {
+          lines.push("", `Round ${n}: render ${job.status}${job.error ? `: ${job.error}` : ""}; stopped.`);
+          break;
+        }
+        const cmp: { score: number | null; differences: string[]; prompt: string } = await (await apiFetch(
+          "/api/clone-image/compare",
+          { method: "POST", body: JSON.stringify({ source_filename: r.source_filename, attempt_job_id: job_id, prompt: current }) },
+        )).json();
+        done.push({ round: n, jobId: job_id, image: job.images[0], score: cmp.score, differences: cmp.differences, prompt: current });
+        current = cmp.prompt;
+      }
+      if (done.length) {
+        // Ties go to the later round: it carries more corrections
+        const best = done.reduce((b, d) => ((d.score ?? 0) >= (b.score ?? 0) ? d : b), done[0]);
+        lines.push("", "Refine rounds (z-image-turbo, seed " + seed + "):");
+        for (const d of done) {
+          lines.push(`- Round ${d.round}: likeness ${d.score ?? "?"}/10, job ${d.jobId} (${API_BASE_URL}/outputs/${d.image})`);
+          for (const diff of d.differences.slice(0, 4)) lines.push(`    · ${diff}`);
+        }
+        lines.push("", `Closest: round ${best.round} (${best.score ?? "?"}/10), job ${best.jobId}. Its prompt:`, best.prompt,
+                   "", "Next suggested prompt (not rendered yet):", current);
+      }
+    }
+    return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+  },
 );
 
 async function main() {
