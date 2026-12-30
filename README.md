@@ -36,6 +36,7 @@ Requests without a valid `X-API-Key` header will be rejected with 401.
 | `generate_audio` | Make speech, music or a sound effect with a local model. Clones a voice from a sample, sings lyrics. |
 | `list_voices` | List the voices saved under a name. |
 | `save_voice` | Keep a voice from a recording or a generated speech clip, for `generate_audio`'s `voice`. |
+| `add_sound_to_video` | Lay a voice-over, music or effects over a finished video, saved as a new clip. |
 | `transcribe_audio` | Turn a local audio or video file, or a generated clip, into text. |
 | `model_status` | Show GPU memory and which models are loaded; check before a video batch, since loading one evicts what's resident. |
 | `get_job_status` | Check status of a generation job by ID. |

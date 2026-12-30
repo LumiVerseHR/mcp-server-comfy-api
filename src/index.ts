@@ -825,6 +825,58 @@ server.registerTool(
   }
 );
 
+server.registerTool(
+  "add_sound_to_video",
+  {
+    title: "Add Sound to Video",
+    description:
+      "Lay one or more sounds over a finished video: a voice-over, music, effects, or all of them together. Make the video with generate_video and the sounds with generate_audio first, then pass their job ids; a sound may also be a local audio file. The result is a new clip in the same series, ready in a second or two; the original is kept and its picture is not re-encoded. The video's own sound stays underneath unless original_volume is 0 (0.3 is a good level under a voice-over; 0.3-0.5 for music under speech). A sound longer than the video is cut at its end with a short fade, unless hold_last_frame is true.",
+    inputSchema: {
+      video_job_id: z.string().describe("Job id of a finished video, from generate_video or an earlier add_sound_to_video"),
+      sounds: z
+        .array(
+          z.object({
+            audio: z.string().describe("An audio job id from generate_audio, or a local audio file"),
+            start: z.number().min(0).max(600).default(0).describe("Seconds into the video"),
+            volume: z.number().min(0).max(2).default(1),
+            fade_in: z.number().min(0).max(30).default(0).describe("Seconds"),
+            fade_out: z.number().min(0).max(30).default(0).describe("Seconds"),
+            loop: z.boolean().default(false).describe("Repeat until the video ends"),
+          })
+        )
+        .min(1)
+        .max(8),
+      original_volume: z.number().min(0).max(2).default(1).describe("The video's own sound; 0 replaces it"),
+      hold_last_frame: z.boolean().default(false).describe("Hold the last frame until the longest sound ends (at most 60 s more)"),
+      series_id: z.number().int().optional().describe("Omitted: the video's own series"),
+    },
+  },
+  async ({ video_job_id, sounds, original_volume, hold_last_frame, series_id }) => {
+    try {
+      const layers = await Promise.all(
+        sounds.map(async ({ audio, ...rest }) => {
+          const source = await resolveAudio(audio);
+          return { ...rest, ...(source.source_job_id ? { audio_job_id: source.source_job_id } : { audio_filename: source.audio_filename }) };
+        })
+      );
+      const res = await apiFetch(`/video/jobs/${encodeURIComponent(video_job_id)}/sound`, {
+        method: "POST",
+        body: JSON.stringify({ layers, original_volume, hold_last_frame, ...(series_id !== undefined ? { series_id } : {}) }),
+      });
+      const clip = (await res.json()) as { job_id: string; video_filename: string; frames: number };
+      const text = [
+        "Sound added; saved as a new clip.",
+        `Job ID: ${clip.job_id}`,
+        `File: ${clip.video_filename} (${(clip.frames / 24).toFixed(1)} s)`,
+        `Save it with download_image("${clip.video_filename}").`,
+      ].join("\n");
+      return { content: [{ type: "text" as const, text }] };
+    } catch (err) {
+      return { content: [{ type: "text" as const, text: (err as Error).message }], isError: true };
+    }
+  }
+);
+
 interface SavedVoice { voice_id: string; name: string; duration: number; reference_text: string | null }
 
 server.registerTool(
