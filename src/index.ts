@@ -515,6 +515,7 @@ server.registerTool(
         in_use: boolean;
       }>;
       switchable: Array<{ id: string; loaded: boolean; estimated_gb: number | null }>;
+      switchable_audio?: Array<{ id: string; loaded: boolean; estimated_gb: number | null }>;
       idle_unload_minutes: number;
     } = await res.json();
 
@@ -527,6 +528,10 @@ server.registerTool(
           `  ${s.id.padEnd(16)} ${s.loaded ? "loaded" : `not loaded (~${s.estimated_gb} GB to load)`}`
       ),
     ];
+    if (d.switchable_audio?.length) {
+      lines.push("", "Audio models:", ...d.switchable_audio.map(
+        (s) => `  ${s.id.padEnd(26)} ${s.loaded ? "loaded" : `not loaded (~${s.estimated_gb} GB to load)`}`));
+    }
     if (d.models.length) {
       lines.push("", `Resident (${d.models.length}):`);
       for (const m of d.models) {
@@ -676,6 +681,181 @@ server.registerTool(
       await sleep(3000);
     }
     return { content: [{ type: "text" as const, text: `Still modelling after ${MESH_POLL_TIMEOUT / 60000} min.\nJob ID: ${job.job_id}\nIt keeps running; it will appear on the /3d page.` }] };
+  }
+);
+
+const AUDIO_POLL_TIMEOUT = 900000; // seconds once loaded; longer when a model loads or jobs queue
+
+interface AudioJob {
+  job_id: string; status: string; task: string; model: string; error?: string; audio_url?: string;
+  duration?: number; run_seconds?: number; seed?: number; result_text?: string; result_language?: string;
+  segments?: Array<{ start: number; end: number; text: string }>;
+}
+
+/** An audio input: a job id reuses that job's clip, anything else is a local file to upload. */
+async function resolveAudio(ref: string): Promise<Record<string, string>> {
+  if (JOB_ID_RE.test(ref)) return { source_job_id: ref };
+  const { readFile } = await import("node:fs/promises");
+  const { basename, resolve } = await import("node:path");
+  const abs = resolve(ref.replace(/^~(?=\/)/, process.env.HOME || "~"));
+  const body = new FormData();
+  body.append("file", new Blob([await readFile(abs)]), basename(abs));
+  const res = await fetch(`${API_BASE_URL}/audio/upload`, {
+    method: "POST",
+    body,
+    headers: API_KEY ? { "X-API-Key": API_KEY } : {},
+  });
+  if (!res.ok) throw new Error(`Uploading ${ref} failed: API ${res.status}: ${await res.text().catch(() => "")}`);
+  return { audio_filename: ((await res.json()) as { filename: string }).filename, audio_name: basename(abs) };
+}
+
+/** Queue an audio job and wait for it. Throws with the job's own error when it fails. */
+async function runAudioJob(body: Record<string, unknown>): Promise<AudioJob> {
+  const created: AudioJob = await (
+    await apiFetch("/audio/jobs", { method: "POST", body: JSON.stringify({ priority: 5, ...body }) })
+  ).json();
+  const start = Date.now();
+  while (Date.now() - start < AUDIO_POLL_TIMEOUT) {
+    const job: AudioJob = await (await apiFetch(`/audio/jobs/${created.job_id}`)).json();
+    if (job.status === "completed") return job;
+    if (job.status === "failed") throw new Error(`Audio job ${job.job_id} failed: ${job.error ?? "unknown"}`);
+    await sleep(1000);
+  }
+  throw new Error(`Audio job ${created.job_id} is still running; it will appear on the /audio page.`);
+}
+
+server.registerTool(
+  "list_audio_models",
+  {
+    title: "List Audio Models",
+    description:
+      "The local audio models by task (tts = text to speech, stt = transcription, music, sfx = sound effects), with each one's licence, length limits and the exact params generate_audio and transcribe_audio accept (voices, languages, tempo, steps). Read this before passing params.",
+    inputSchema: { task: z.enum(["tts", "stt", "music", "sfx"]).optional() },
+  },
+  async ({ task }) => {
+    const d: {
+      defaults: Record<string, string>;
+      models: Array<{
+        id: string; label: string; tasks: string[]; summary: string; licence: string; vram_gb: number;
+        reference?: string; lyrics?: boolean; max_chars?: number; duration?: { min: number; max: number; default: number };
+        params: Array<{ key: string; type: string; default: unknown; min?: number; max?: number; options?: Array<{ value: string; label: string }> }>;
+      }>;
+    } = await (await apiFetch("/audio/models")).json();
+    const lines: string[] = [];
+    for (const m of d.models.filter((x) => !task || x.tasks.includes(task))) {
+      const isDefault = m.tasks.filter((t) => d.defaults[t] === m.id);
+      lines.push(`${m.id} (${m.tasks.join(", ")}${isDefault.length ? `; default for ${isDefault.join(", ")}` : ""}) - ${m.summary}`);
+      lines.push(`  licence: ${m.licence}; ~${m.vram_gb} GB`);
+      if (m.duration) lines.push(`  duration: ${m.duration.min}-${m.duration.max} s, default ${m.duration.default}`);
+      if (m.max_chars) lines.push(`  text: up to ${m.max_chars} characters`);
+      if (m.reference) lines.push("  takes voice_sample");
+      if (m.lyrics) lines.push("  takes lyrics");
+      for (const p of m.params) {
+        const range = p.options ? p.options.map((o) => (o.value === "" ? '""' : o.value)).join(" | ") : p.type === "number" ? `${p.min}-${p.max}` : p.type;
+        lines.push(`  params.${p.key}: ${range} (default ${JSON.stringify(p.default)})`);
+      }
+      lines.push("");
+    }
+    return { content: [{ type: "text" as const, text: lines.join("\n").trim() }] };
+  }
+);
+
+server.registerTool(
+  "generate_audio",
+  {
+    title: "Generate Audio",
+    description:
+      'Make speech, music or a sound effect with a local model on the workstation, and wait for it. task "tts" reads prompt aloud: kokoro (default, instant, English and a few others), omnivoice (Croatian and 600+ languages, designed or cloned voices, non-commercial licence), zonos3-mini (character voices or cloning, 43 languages, no Croatian), vits-hr (plain Croatian). task "music": ace-step-1.5 (default; songs with sung lyrics, or instrumental without lyrics) or stable-audio-3-medium (instrumental). task "sfx": stable-audio-3-small-sfx (default) or stable-audio-3-medium; describe one sound and where it happens. For music describe genre, mood, instruments and voice. Call list_audio_models for voices and params. Clips go to the private "API_generated" series unless series_id is given. Pass save_dir to download the file. Clone a voice only with that person\'s permission.',
+    inputSchema: {
+      task: z.enum(["tts", "music", "sfx"]),
+      prompt: z.string().describe("tts: the exact words to say. music, sfx: a description of the sound"),
+      model: z.string().optional().describe("Model id from list_audio_models; default depends on the task"),
+      lyrics: z.string().optional().describe("ace-step-1.5 only: lyrics with [Verse] / [Chorus] tags; omit for an instrumental"),
+      duration: z.number().optional().describe("music, sfx: length in seconds"),
+      voice_sample: z.string().optional()
+        .describe("zonos3-mini, omnivoice: clone this voice. A local audio file (5-15 s of clear speech) or an audio job id"),
+      voice_sample_text: z.string().optional().describe("omnivoice: what the sample says; transcribed for you when omitted"),
+      params: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional()
+        .describe('Model settings from list_audio_models, e.g. {"voice":"bf_emma"} or {"bpm":90,"language":"hr"}'),
+      seed: z.number().int().optional(),
+      format: z.enum(["mp3", "flac"]).default("mp3"),
+      series_id: z.number().int().optional(),
+      save_dir: z.string().optional().describe("Local directory to save the clip into"),
+    },
+  },
+  async ({ task, prompt, model, lyrics, duration, voice_sample, voice_sample_text, params, seed, format, series_id, save_dir }) => {
+    try {
+      const job = await runAudioJob({
+        task, prompt, format,
+        ...(model ? { model } : {}),
+        ...(lyrics ? { lyrics } : {}),
+        ...(duration !== undefined ? { duration } : {}),
+        ...(voice_sample ? await resolveAudio(voice_sample) : {}),
+        ...(voice_sample_text ? { reference_text: voice_sample_text } : {}),
+        ...(params ? { params } : {}),
+        ...(seed !== undefined ? { seed } : {}),
+        series_id: series_id ?? (await getApiGeneratedSeriesId()),
+      });
+      const url = `${API_BASE_URL}${job.audio_url}`;
+      const lines = [
+        "Audio generated.",
+        `Job ID: ${job.job_id}`,
+        `Model: ${job.model}, seed ${job.seed}`,
+        `File: ${url} (${job.duration?.toFixed(1)} s)`,
+        job.run_seconds != null ? `Made in ${job.run_seconds} s` : "",
+      ];
+      if (save_dir) {
+        const { writeFile, mkdir } = await import("node:fs/promises");
+        const { join, resolve } = await import("node:path");
+        const dir = resolve(save_dir.replace(/^~(?=\/)/, process.env.HOME || "~"));
+        await mkdir(dir, { recursive: true });
+        const res = await fetch(url, { headers: API_KEY ? { "X-API-Key": API_KEY } : {} });
+        if (!res.ok) throw new Error(`Download failed: ${res.status}`);
+        const target = join(dir, job.audio_url!.split("/").pop()!);
+        await writeFile(target, Buffer.from(await res.arrayBuffer()));
+        lines.push(`Saved to: ${target}`);
+      }
+      return { content: [{ type: "text" as const, text: lines.filter(Boolean).join("\n") }] };
+    } catch (err) {
+      return { content: [{ type: "text" as const, text: (err as Error).message }], isError: true };
+    }
+  }
+);
+
+server.registerTool(
+  "transcribe_audio",
+  {
+    title: "Transcribe Audio",
+    description:
+      "Turn speech into text with a local model on the workstation. Input: a local audio or video file, or the job id of a clip from generate_audio. Models: whisper-large-v3-turbo (default, 99 languages with Croatian), parakeet-v3 (smallest, 25 European languages with Croatian), cohere-transcribe-2 (14 languages, no Croatian). Returns the text, and timed segments when timestamps is true.",
+    inputSchema: {
+      audio: z.string().describe("Local audio or video file, or an audio job id"),
+      model: z.enum(["whisper-large-v3-turbo", "parakeet-v3", "cohere-transcribe-2"]).default("whisper-large-v3-turbo"),
+      language: z.string().optional().describe('Language code such as "hr" or "en"; detected when omitted. Not for parakeet-v3'),
+      timestamps: z.boolean().default(false).describe("Also list the segments with their times"),
+      series_id: z.number().int().optional(),
+    },
+  },
+  async ({ audio, model, language, timestamps, series_id }) => {
+    try {
+      const job = await runAudioJob({
+        task: "stt", model,
+        ...(await resolveAudio(audio)),
+        ...(language ? { params: { language } } : {}),
+        series_id: series_id ?? (await getApiGeneratedSeriesId()),
+      });
+      const lines = [
+        `Job ID: ${job.job_id} (${job.model}${job.result_language ? `, ${job.result_language}` : ""}, ${job.duration?.toFixed(1)} s of audio)`,
+        "",
+        job.result_text || "(no speech found)",
+      ];
+      if (timestamps && job.segments?.length) {
+        lines.push("", ...job.segments.map((s) => `[${s.start.toFixed(2)}-${s.end.toFixed(2)}] ${s.text}`));
+      }
+      return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+    } catch (err) {
+      return { content: [{ type: "text" as const, text: (err as Error).message }], isError: true };
+    }
   }
 );
 
