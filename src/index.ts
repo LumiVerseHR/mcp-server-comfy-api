@@ -745,7 +745,7 @@ server.registerTool(
     for (const m of d.models.filter((x) => !task || x.tasks.includes(task))) {
       const isDefault = m.tasks.filter((t) => d.defaults[t] === m.id);
       lines.push(`${m.id} (${m.tasks.join(", ")}${isDefault.length ? `; default for ${isDefault.join(", ")}` : ""}) - ${m.summary}`);
-      lines.push(`  licence: ${m.licence}; ~${m.vram_gb} GB`);
+      lines.push(`  licence: ${m.licence}; ${m.vram_gb ? `~${m.vram_gb} GB` : "runs on the CPU"}`);
       if (m.duration) lines.push(`  duration: ${m.duration.min}-${m.duration.max} s, default ${m.duration.default}`);
       if (m.max_chars) lines.push(`  text: up to ${m.max_chars} characters`);
       if (m.reference) lines.push("  takes voice_sample");
@@ -765,7 +765,7 @@ server.registerTool(
   {
     title: "Generate Audio",
     description:
-      'Make speech, music or a sound effect with a local model on the workstation, and wait for it. task "tts" reads prompt aloud: kokoro (default, instant, English and a few others), omnivoice (Croatian and 600+ languages, designed or cloned voices, non-commercial licence), zonos3-mini (character voices or cloning, 43 languages, no Croatian), vits-hr (plain Croatian). task "music": ace-step-1.5 (default; songs with sung lyrics, or instrumental without lyrics) or stable-audio-3-medium (instrumental). task "sfx": stable-audio-3-small-sfx (default) or stable-audio-3-medium; describe one sound and where it happens. For music describe genre, mood, instruments and voice. Call list_audio_models for voices and params. Clips go to the private "API_generated" series unless series_id is given. Pass save_dir to download the file. Clone a voice only with that person\'s permission.',
+      'Make speech, music or a sound effect with a local model on the workstation, and wait for it. task "tts" reads prompt aloud: kokoro (default, instant, English and a few others), supertonic-3 (Croatian and 30 more languages, ten fixed voices, commercial use allowed), omnivoice (Croatian and 600+ languages, designed or cloned voices, non-commercial licence), zonos3-mini (character voices or cloning, 43 languages, no Croatian), vits-hr (plain Croatian). task "music": ace-step-1.5 (default; songs with sung lyrics, or instrumental without lyrics) or stable-audio-3-medium (instrumental). task "sfx": stable-audio-3-small-sfx (default) or stable-audio-3-medium; describe one sound and where it happens. For music describe genre, mood, instruments and voice. Call list_audio_models for voices and params. Clips go to the private "API_generated audio" series unless series_id is given. Pass save_dir to download the file. Clone a voice only with that person\'s permission.',
     inputSchema: {
       task: z.enum(["tts", "music", "sfx"]),
       prompt: z.string().describe("tts: the exact words to say. music, sfx: a description of the sound"),
