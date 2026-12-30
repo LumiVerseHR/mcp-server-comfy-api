@@ -765,13 +765,15 @@ server.registerTool(
   {
     title: "Generate Audio",
     description:
-      'Make speech, music or a sound effect with a local model on the workstation, and wait for it. task "tts" reads prompt aloud: kokoro (default, instant, English and a few others), supertonic-3 (Croatian and 30 more languages, ten fixed voices, commercial use allowed), omnivoice (Croatian and 600+ languages, designed or cloned voices, non-commercial licence), zonos3-mini (character voices or cloning, 43 languages, no Croatian), vits-hr (plain Croatian). task "music": ace-step-1.5 (default; songs with sung lyrics, or instrumental without lyrics) or stable-audio-3-medium (instrumental). task "sfx": stable-audio-3-small-sfx (default) or stable-audio-3-medium; describe one sound and where it happens. For music describe genre, mood, instruments and voice. Call list_audio_models for voices and params. Clips go to the private "API_generated audio" series unless series_id is given. Pass save_dir to download the file. Clone a voice only with that person\'s permission.',
+      'Make speech, music or a sound effect with a local model on the workstation, and wait for it. task "tts" reads prompt aloud: kokoro (default, instant, English and a few others), supertonic-3 (Croatian and 30 more languages, ten fixed voices, commercial use allowed), omnivoice (Croatian and 600+ languages, designed or cloned voices, non-commercial licence), zonos3-mini (character voices or cloning, 43 languages, no Croatian), vits-hr (plain Croatian). task "music": ace-step-1.5 (default; songs with sung lyrics, or instrumental without lyrics) or stable-audio-3-medium (instrumental). task "sfx": stable-audio-3-small-sfx (default) or stable-audio-3-medium; describe one sound and where it happens. For music describe genre, mood, instruments and voice. Call list_audio_models for voices and params, list_voices for voices the user saved. Clips are levelled to the same loudness, and silence at the end is cut, so music can come out a little shorter than asked. Clips go to the private "API_generated audio" series unless series_id is given. Pass save_dir to download the file. Clone a voice only with that person\'s permission.',
     inputSchema: {
       task: z.enum(["tts", "music", "sfx"]),
       prompt: z.string().describe("tts: the exact words to say. music, sfx: a description of the sound"),
       model: z.string().optional().describe("Model id from list_audio_models; default depends on the task"),
       lyrics: z.string().optional().describe("ace-step-1.5 only: lyrics with [Verse] / [Chorus] tags; omit for an instrumental"),
       duration: z.number().optional().describe("music, sfx: length in seconds"),
+      voice: z.string().optional()
+        .describe("omnivoice (used when no model is given), zonos3-mini: speak with a saved voice, by name (list_voices)"),
       voice_sample: z.string().optional()
         .describe("zonos3-mini, omnivoice: clone this voice. A local audio file (5-15 s of clear speech) or an audio job id"),
       voice_sample_text: z.string().optional().describe("omnivoice: what the sample says; transcribed for you when omitted"),
@@ -783,13 +785,14 @@ server.registerTool(
       save_dir: z.string().optional().describe("Local directory to save the clip into"),
     },
   },
-  async ({ task, prompt, model, lyrics, duration, voice_sample, voice_sample_text, params, seed, format, series_id, save_dir }) => {
+  async ({ task, prompt, model, lyrics, duration, voice, voice_sample, voice_sample_text, params, seed, format, series_id, save_dir }) => {
     try {
       const job = await runAudioJob({
         task, prompt, format,
         ...(model ? { model } : {}),
         ...(lyrics ? { lyrics } : {}),
         ...(duration !== undefined ? { duration } : {}),
+        ...(voice ? { voice } : {}),
         ...(voice_sample ? await resolveAudio(voice_sample) : {}),
         ...(voice_sample_text ? { reference_text: voice_sample_text } : {}),
         ...(params ? { params } : {}),
@@ -816,6 +819,47 @@ server.registerTool(
         lines.push(`Saved to: ${target}`);
       }
       return { content: [{ type: "text" as const, text: lines.filter(Boolean).join("\n") }] };
+    } catch (err) {
+      return { content: [{ type: "text" as const, text: (err as Error).message }], isError: true };
+    }
+  }
+);
+
+interface SavedVoice { voice_id: string; name: string; duration: number; reference_text: string | null }
+
+server.registerTool(
+  "list_voices",
+  {
+    title: "List Saved Voices",
+    description: "Voices saved under a name on the /audio page or with save_voice, for generate_audio's voice. Private ones are not listed.",
+    inputSchema: {},
+  },
+  async () => {
+    const voices: SavedVoice[] = await (await apiFetch("/audio/voices")).json();
+    const text = voices.map((v) => `${v.name} (${v.duration.toFixed(1)} s sample${v.reference_text ? `: "${v.reference_text}"` : ""})`).join("\n");
+    return { content: [{ type: "text" as const, text: text || "No saved voices yet; save_voice keeps one." }] };
+  }
+);
+
+server.registerTool(
+  "save_voice",
+  {
+    title: "Save Voice",
+    description:
+      "Keep a voice under a name so generate_audio can speak with it again (voice). From a local recording, or from the job id of a speech clip, such as one omnivoice designed. 5-15 seconds of clear speech from one person; a longer one is cut at a pause. Only with that person's permission.",
+    inputSchema: {
+      name: z.string().min(1).max(60),
+      audio: z.string().describe("Local audio or video file, or the job id of a speech clip"),
+      text: z.string().optional().describe("What the recording says; transcribed when first needed if omitted"),
+    },
+  },
+  async ({ name, audio, text }) => {
+    try {
+      const { audio_name: _unused, ...source } = await resolveAudio(audio);
+      const v: SavedVoice = await (
+        await apiFetch("/audio/voices", { method: "POST", body: JSON.stringify({ name, ...source, ...(text ? { reference_text: text } : {}) }) })
+      ).json();
+      return { content: [{ type: "text" as const, text: `Saved the voice "${v.name}" (${v.duration.toFixed(1)} s). Use it with generate_audio, voice: "${v.name}".` }] };
     } catch (err) {
       return { content: [{ type: "text" as const, text: (err as Error).message }], isError: true };
     }

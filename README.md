@@ -34,6 +34,8 @@ Requests without a valid `X-API-Key` header will be rejected with 401.
 | `generate_video` | Make a video with sound from a generated image (job ID), text, first + last frame, or reference images. `pika-h3-flex` is the default; `ltx-2.5` is fastest; `minimax-h3` animates images. Waits for completion. |
 | `list_audio_models` | List the local audio models with their licences, limits and parameters. |
 | `generate_audio` | Make speech, music or a sound effect with a local model. Clones a voice from a sample, sings lyrics. |
+| `list_voices` | List the voices saved under a name. |
+| `save_voice` | Keep a voice from a recording or a generated speech clip, for `generate_audio`'s `voice`. |
 | `transcribe_audio` | Turn a local audio or video file, or a generated clip, into text. |
 | `model_status` | Show GPU memory and which models are loaded; check before a video batch, since loading one evicts what's resident. |
 | `get_job_status` | Check status of a generation job by ID. |
