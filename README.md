@@ -33,7 +33,7 @@ Requests without a valid `X-API-Key` header will be rejected with 401.
 | `generate_image` | Generate a z-image from a text prompt. Waits for completion (up to 3 min). All images go to a private "API_generated" series. |
 | `generate_video` | Make a video with sound from a generated image (job ID), text, first + last frame, or reference images. `pika-h3-flex` is the default; `ltx-2.5` is fastest; `minimax-h3` animates images. Waits for completion. |
 | `list_audio_models` | List the local audio models with their licences, limits and parameters. |
-| `generate_audio` | Make speech, music or a sound effect with a local model. Clones a voice from a sample, sings lyrics. |
+| `generate_audio` | Make speech, music or a sound effect with a local model. Clones a voice from a sample, sings lyrics. Reads texts of up to 60,000 characters, `[pause 2]` for quiet. |
 | `list_voices` | List the voices saved under a name. |
 | `save_voice` | Keep a voice from a recording or a generated speech clip, for `generate_audio`'s `voice`. |
 | `add_sound_to_video` | Lay a voice-over, music or effects over a finished video, saved as a new clip. |

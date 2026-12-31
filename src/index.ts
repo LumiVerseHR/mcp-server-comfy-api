@@ -688,7 +688,7 @@ const AUDIO_POLL_TIMEOUT = 900000; // seconds once loaded; longer when a model l
 
 interface AudioJob {
   job_id: string; status: string; task: string; model: string; error?: string; audio_url?: string;
-  duration?: number; run_seconds?: number; seed?: number; result_text?: string; result_language?: string;
+  duration?: number; run_seconds?: number; seed?: number; parts_total?: number; result_text?: string; result_language?: string;
   segments?: Array<{ start: number; end: number; text: string }>;
 }
 
@@ -768,7 +768,7 @@ server.registerTool(
       'Make speech, music or a sound effect with a local model on the workstation, and wait for it. task "tts" reads prompt aloud: kokoro (default, instant, English and a few others), supertonic-3 (Croatian and 30 more languages, ten fixed voices, commercial use allowed), omnivoice (Croatian and 600+ languages, designed or cloned voices, non-commercial licence), zonos3-mini (character voices or cloning, 43 languages, no Croatian), vits-hr (plain Croatian). task "music": ace-step-1.5 (default; songs with sung lyrics, or instrumental without lyrics) or stable-audio-3-medium (instrumental). task "sfx": stable-audio-3-small-sfx (default) or stable-audio-3-medium; describe one sound and where it happens. For music describe genre, mood, instruments and voice. Call list_audio_models for voices and params, list_voices for voices the user saved. Clips are levelled to the same loudness, and silence at the end is cut, so music can come out a little shorter than asked. Clips go to the private "API_generated audio" series unless series_id is given. Pass save_dir to download the file. Clone a voice only with that person\'s permission.',
     inputSchema: {
       task: z.enum(["tts", "music", "sfx"]),
-      prompt: z.string().describe("tts: the exact words to say. music, sfx: a description of the sound"),
+      prompt: z.string().describe("tts: the exact words to say, up to 60,000 characters (about 70 minutes). A long text is spoken in parts with one voice and joined; blank lines give a longer pause, [pause 2] two seconds of quiet. music, sfx: a description of the sound"),
       model: z.string().optional().describe("Model id from list_audio_models; default depends on the task"),
       lyrics: z.string().optional().describe("ace-step-1.5 only: lyrics with [Verse] / [Chorus] tags; omit for an instrumental"),
       duration: z.number().optional().describe("music, sfx: length in seconds"),
@@ -806,6 +806,7 @@ server.registerTool(
         `Model: ${job.model}, seed ${job.seed}`,
         `File: ${url} (${job.duration?.toFixed(1)} s)`,
         job.run_seconds != null ? `Made in ${job.run_seconds} s` : "",
+        job.parts_total ? `Spoken in ${job.parts_total} parts; any one can be redone on the /audio page` : "",
       ];
       if (save_dir) {
         const { writeFile, mkdir } = await import("node:fs/promises");
